@@ -8702,5 +8702,224 @@ html:has(#npv.open.djpick) #player,body.djintro:has(#npv.open) #player{opacity:0
   window.__dj = { open, sync: () => syncView(), active: () => !!(djPill || ($('djmood') && $('djmood').classList.contains('on'))), on: () => false, settingsHtml, wireSettings, _t: { plan, pickVoice, lineFor: (t, p, sec, tag) => { sess = { tag: tag || 'Keeping it going', mood: null, asides: GEN.aside, songs: 2, t0: Date.now() }; bags = {}; return lineFor(t, p, sec); } } };
 })();
 </script>
+<style id="connect-css">
+.cxbtn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:none;border:0;color:inherit;cursor:pointer;font:inherit;font-size:13px;padding:6px 8px;opacity:.75}
+.cxbtn.on{color:#1ed760;opacity:1}
+#cxnp{display:flex;margin:8px auto 0}
+.cxvol{width:100%;margin:10px 0}
+</style>
+<script>
+/* ===== Isai Connect: one device plays, the others control it ===== */
+(function(){
+  if (typeof acct === 'undefined') return;
+  const native = !!window.IsaiNative;
+  const box = native ? localStorage : sessionStorage;
+  let me = box.getItem('isai_device_id');
+  if (!me) { me = 'd' + Math.random().toString(36).slice(2) + Date.now().toString(36); box.setItem('isai_device_id', me); }
+  const ua = navigator.userAgent;
+  let myName = localStorage.getItem('isai_device_name') ||
+    (/iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android phone' : /Windows/.test(ua) ? 'Windows PC' : /Mac/.test(ua) ? 'Mac' : 'Web player');
+  if (!localStorage.getItem('isai_device_name') && navigator.userAgentData && navigator.userAgentData.getHighEntropyValues)
+    navigator.userAgentData.getHighEntropyValues(['model']).then(v => { if (v.model) myName = v.model; }).catch(() => {});
+
+  let devices = [], active = null, since = 0, remote = false, st = null, stAt = 0, realA = null;
+  let lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, taking = false, shownId = null, shownPaused = null;
+  const orig = { play: playCurrent, step, preload: preloadNext, queue: addToQueue };
+  const signedIn = () => !window.__guest && !!acctTok();
+
+  async function call(path, body){
+    const r = await fetch(ACCT_SERVER + '/isai/connect/' + path, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': acctTok() },
+      body: JSON.stringify(Object.assign({ device_id: me, name: myName }, body)) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || 'Connect error');
+    return d;
+  }
+  let chain = Promise.resolve();   // commands arrive in the order they were tapped
+  const cmd = c => { chain = chain.then(() => call('command', { cmd: c })).catch(e => toast(e.message, true)); };
+
+  /* a slice of the queue around the current song, so long playlists stay small */
+  function snapshot(pos){
+    const from = Math.max(0, qi - 20), list = queue.slice(from, from + 200).map(slim);
+    return { queue: list, qi: qi - from, qEnd: qEnd > qi ? qEnd - from : -1, queueName,
+      pos: pos === undefined ? (a.src ? a.currentTime || 0 : restorePos || 0) : pos,
+      dur: a.duration || (current && current.duration) || 0, paused: a.paused, vol: a.volume, shuffle, repeat };
+  }
+  const nowPos = () => !st ? 0 : Math.min(st.dur || 1e9, st.pos + (st.paused ? 0 : (Date.now() - stAt) / 1000));
+  const freeze = () => { st.pos = nowPos(); stAt = Date.now(); };
+
+  /* stands in for the media element while another device is the speaker: nothing is loaded here */
+  const ghost = {
+    src: 'remote', _tid: null, ended: false, readyState: 4, playbackRate: 1, buffered: { length: 0 },
+    get paused(){ return !st || st.paused; },
+    get duration(){ return (st && st.dur) || 0; },
+    get currentTime(){ return nowPos(); },
+    set currentTime(v){ if (!st) return; st.pos = v; stAt = Date.now(); cmd({ type: 'seek', pos: v }); paint(); },
+    get volume(){ return st ? st.vol : 1; },
+    set volume(v){ if (!st) return; st.vol = v; clearTimeout(this._v); this._v = setTimeout(() => cmd({ type: 'volume', v }), 150); },
+    play(){ if (st) { freeze(); st.paused = false; cmd({ type: 'resume' }); setPP(); } return Promise.resolve(); },
+    pause(){ if (st) { freeze(); st.paused = true; cmd({ type: 'pause' }); setPP(); } },
+    load(){}, removeAttribute(){}, addEventListener(){}, removeEventListener(){}
+  };
+
+  function goRemote(){
+    if (remote) return;
+    remote = true; token++; dropPre(); loading = false; buffering = false; shownId = null; shownPaused = null;
+    realA = a; a = ghost;                       // swap first, so the old element's events are ignored
+    for (const el of [realA, standby]) { try { el.pause(); el.removeAttribute('src'); el.load(); } catch {} el._tid = null; }
+    $('pp').classList.remove('loading'); $('mpp').classList.remove('loading');
+  }
+  function goLocal(){
+    if (!remote) return;
+    const pos = nowPos();
+    remote = false; a = realA; restorePos = pos; userPaused = true; setPP();
+  }
+
+  function adopt(p){
+    queue = p.queue.slice(); qi = p.qi; qEnd = p.qEnd; queueName = p.queueName || ''; queueOwned = true;
+  }
+  function show(p){
+    st = p; adopt(p);
+    const t = queue[qi]; if (!t) return;
+    current = t; ghost._tid = t.id; userPaused = true;       // userPaused keeps the stall watchdog quiet
+    if (shownId !== t.id) {
+      shownId = t.id; shownPaused = null;
+      $('player').classList.add('on');
+      setImg($('pimg'), t, 160);
+      $('ptitle').textContent = t.title; $('partist').innerHTML = artistLinks(t);
+      markPlaying(); updateNP(); tint(t); msMeta(t); lyProbe(t);
+    }
+    shuffle = !!p.shuffle; repeat = p.repeat || 'off';
+    paintModes(); $('vol').value = p.vol * 100; fillRange($('vol'));
+    if ($('npv').classList.contains('open') && npTab === 'queue') renderQueue();
+    paint();
+  }
+  function paintModes(){
+    document.querySelectorAll('#shuf,#mshuf').forEach(b => b.classList.toggle('on', shuffle));
+    document.querySelectorAll('#rep,#mrep').forEach(b => b.className = repeat === 'off' ? '' : 'on ' + repeat);
+  }
+  function paint(){
+    if (!remote || !st) return;
+    const pos = nowPos(), d = st.dur || 0, p = d ? pos / d : 0;
+    $('cur').textContent = $('mcur').textContent = fmt(pos);
+    $('dur').textContent = $('mdur').textContent = '-' + fmt(Math.max(0, d - pos));
+    $('mprog').style.width = (p * 100) + '%';
+    if (!seeking) { $('seek').value = $('mseek').value = p * 1000; fillRange($('seek')); fillRange($('mseek')); }
+    if (shownPaused !== st.paused) { shownPaused = st.paused; setPP(); }
+    if (npTab === 'lyrics') lyUpdate();
+  }
+
+  async function start(p){
+    adopt(p); shuffle = !!p.shuffle; repeat = p.repeat || 'off'; paintModes();
+    userPaused = false; taking = true;
+    try { await orig.play(p.pos || 0); if (p.paused) { userPaused = true; a.pause(); } }
+    finally { taking = false; lastSig = ''; }
+  }
+  function run(c){
+    if (c.type === 'take') { goLocal(); if (c.play && c.play.queue.length) start(c.play); return; }
+    if (remote) return;
+    if (c.type === 'play') start(c);
+    else if (c.type === 'pause') { userPaused = true; a.pause(); }
+    else if (c.type === 'resume') { if (a.paused) doPP(); }
+    else if (c.type === 'next') orig.step(1);
+    else if (c.type === 'prev') doPrev();
+    else if (c.type === 'seek') { if (a.src) a.currentTime = c.pos; else restorePos = c.pos; }
+    else if (c.type === 'volume') { a.volume = standby.volume = c.v; $('vol').value = c.v * 100; fillRange($('vol')); }
+    else if (c.type === 'mode') { shuffle = c.shuffle; repeat = c.repeat; paintModes(); if (current) schedulePreload(600); }
+    else if (c.type === 'queue') {
+      const id = current && current.id; adopt(c);
+      const i = queue.findIndex(t => t.id === id); if (i >= 0) qi = i;
+      schedulePreload(600); if ($('npv').classList.contains('open')) renderQueue();
+    }
+  }
+
+  playCurrent = function(startAt = 0){
+    if (!remote) return orig.play(startAt);
+    const p = snapshot(startAt); p.paused = false;
+    if (!p.queue[p.qi]) return;
+    st = Object.assign(p, { vol: st ? st.vol : 1, dur: p.queue[p.qi].duration || 0 }); stAt = Date.now();
+    cmd(Object.assign({ type: 'play' }, p)); show(st);
+  };
+  step = function(d, auto){ if (!remote) return orig.step(d, auto); if (!auto) cmd({ type: d > 0 ? 'next' : 'prev' }); };
+  preloadNext = function(){ if (!remote) return orig.preload(); };
+  addToQueue = function(t){
+    orig.queue(t);
+    if (remote && st) cmd(Object.assign({ type: 'queue' }, snapshot()));
+  };
+  document.addEventListener('click', e => {
+    if (remote && e.target.closest && e.target.closest('#shuf,#mshuf,#rep,#mrep'))
+      setTimeout(() => cmd({ type: 'mode', shuffle, repeat }), 0);
+  }, true);
+
+  function report(){
+    if (remote || taking || loading || !signedIn() || !current || qi < 0 || (active && active !== me)) return;
+    if (!active && a.paused) return;
+    const s = snapshot();
+    const sig = [current.id, s.paused, s.qi, s.queue.map(t => t.id).join(), s.shuffle, s.repeat, s.vol].join('|');
+    const now = Date.now(), expected = lastPos + (s.paused ? 0 : (now - lastPosAt) / 1000);
+    if (sig === lastSig && now - lastSent < 5000 && Math.abs(s.pos - expected) < 2) return;
+    lastSig = sig; lastSent = now; lastPos = s.pos; lastPosAt = now;
+    call('state', { play: s }).then(d => { active = d.active; }).catch(() => { lastSig = ''; });
+  }
+
+  function apply(d){
+    devices = d.devices; active = d.active; since = d.rev;
+    if (active && active !== me) { goRemote(); stAt = Date.now() - d.age_ms; if (d.play) show(d.play); }
+    else if (remote) goLocal();
+    d.commands.forEach(run);
+    label();
+  }
+  async function loop(){
+    for (;;) {
+      if (!signedIn()) { await new Promise(r => setTimeout(r, 3000)); continue; }
+      try { apply(await call('poll', { since })); }
+      catch { since = 0; await new Promise(r => setTimeout(r, 4000)); }
+    }
+  }
+
+  /* ---------- speaker button + device picker ---------- */
+  const mk = id => { const b = document.createElement('button'); b.id = id; b.className = 'cxbtn'; b.title = 'Devices'; b.onclick = e => { e.stopPropagation(); picker(); }; return b; };
+  const buttons = [mk('cxbar'), mk('cxnp')];
+  $('player').querySelector('.rt').before(buttons[0]);
+  document.querySelector('#npv .npctl').after(buttons[1]);
+  const nameOf = id => (devices.find(d => d.id === id) || {}).name || 'another device';
+  function label(){
+    const away = active && active !== me;
+    buttons.forEach((b, i) => {
+      b.classList.toggle('on', !!away);
+      b.innerHTML = ic('vol', 18) + (away ? '<span>' + (i ? 'Listening on ' + esc(nameOf(active)) : '') + '</span>' : '');
+      b.title = away ? 'Listening on ' + nameOf(active) : 'Devices';
+    });
+  }
+  function picker(){
+    if (!signedIn()) return toast('Sign in to use other devices', true);
+    const speaker = active || me;
+    const rows = devices.length ? devices : [{ id: me, name: myName }];
+    const sh = openModal('<h3>Play on</h3>' + rows.map(d =>
+      `<button class="plr act" data-d="${esc(d.id)}"><span class="plc">${ic(d.id === speaker ? 'vol' : 'play', 20)}</span><span class="qm"><b>${esc(d.name)}${d.id === me ? ' (this device)' : ''}</b><span>${d.id === speaker ? 'Playing here' : 'Tap to play here'}</span></span></button>`).join('')
+      + (remote && st ? `<input class="cxvol" type="range" min="0" max="100" value="${Math.round(st.vol * 100)}" aria-label="Speaker volume">` : '')
+      + (rows.length < 2 ? '<p class="qmsg">Open Isai on another device with the same account.</p>' : '')
+      + '<button class="plr act" data-rename="1"><span class="qm"><b>Rename this device</b></span></button>');
+    const v = sh.querySelector('.cxvol'); if (v) { fillRange(v); v.oninput = () => { fillRange(v); ghost.volume = v.value / 100; }; }
+    sh.onclick = e => {
+      if (e.target.closest('[data-rename]')) {
+        const n = prompt('Device name', myName);
+        if (n && n.trim()) { myName = n.trim().slice(0, 40); localStorage.setItem('isai_device_name', myName); closeModal(); }
+        return;
+      }
+      const r = e.target.closest('[data-d]'); if (!r) return;
+      const target = r.dataset.d; closeModal();
+      if (target === speaker) return;
+      call('transfer', { target, play: current && qi >= 0 ? snapshot() : null }).catch(err => toast(err.message, true));
+    };
+  }
+  /* iOS only lets media start later if the element was touched by a tap first */
+  addEventListener('pointerdown', () => { if (!remote) for (const el of [a, standby]) if (!el.getAttribute('src')) el.load(); }, { once: true, capture: true });
+
+  label();
+  setInterval(() => { paint(); report(); }, 500);
+  loop();
+})();
+</script>
 </body>
 </html>
