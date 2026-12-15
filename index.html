@@ -8703,10 +8703,19 @@ html:has(#npv.open.djpick) #player,body.djintro:has(#npv.open) #player{opacity:0
 })();
 </script>
 <style id="connect-css">
-.cxbtn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:none;border:0;color:inherit;cursor:pointer;font:inherit;font-size:13px;padding:6px 8px;opacity:.75}
-.cxbtn.on{color:#1ed760;opacity:1}
-#cxnp{display:flex;margin:8px auto 0}
+.cxbtn{display:inline-flex;align-items:center;justify-content:center;background:none;border:0;color:inherit;cursor:pointer;font:inherit}
+#cxnp{display:none}
+#cxaway{position:fixed;display:none;align-items:center;justify-content:flex-end;gap:8px;height:28px;padding:0 16px;border:0;border-radius:10px;background:#1ed760;color:#000;font:inherit;font-size:13px;font-weight:700;cursor:pointer;z-index:40;left:calc(var(--navw) + 16px);right:16px;bottom:14px;max-width:900px;margin:0 auto}
+body.cxaway #player.on ~ #cxaway{display:flex}
+body.cxaway #player{bottom:48px!important}
 .cxvol{width:100%;margin:10px 0}
+@media (max-width:720px){
+  #cxaway{left:10px;right:10px;justify-content:center;bottom:calc(66px + var(--sab))}
+  body.cxaway #player{bottom:calc(100px + var(--sab))!important}
+  #cxnp{display:flex;gap:8px;margin:8px auto 0;padding:6px 12px;font-size:13px;font-weight:600;opacity:.75}
+  body.cxaway #cxnp{color:#1ed760;opacity:1}
+}
+html:has(#npv.open) #cxaway{display:none!important}
 </style>
 <script>
 /* ===== Isai Connect: one device plays, the others control it ===== */
@@ -8723,7 +8732,7 @@ html:has(#npv.open.djpick) #player,body.djintro:has(#npv.open) #player{opacity:0
     navigator.userAgentData.getHighEntropyValues(['model']).then(v => { if (v.model) myName = v.model; }).catch(() => {});
 
   let devices = [], active = null, since = 0, remote = false, st = null, stAt = 0, realA = null;
-  let lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, taking = false, shownId = null, shownPaused = null;
+  let claiming = false, lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, taking = false, shownId = null, shownPaused = null;
   const orig = { play: playCurrent, step, preload: preloadNext, queue: addToQueue };
   const signedIn = () => !window.__guest && !!acctTok();
 
@@ -8835,6 +8844,10 @@ html:has(#npv.open.djpick) #player,body.djintro:has(#npv.open) #player{opacity:0
 
   playCurrent = function(startAt = 0){
     if (!remote) return orig.play(startAt);
+    if (st && st.paused) {                      // nothing is actually playing elsewhere: play it here
+      goLocal(); active = me; claiming = true; userPaused = false; label();
+      return orig.play(startAt);
+    }
     const p = snapshot(startAt); p.paused = false;
     if (!p.queue[p.qi]) return;
     st = Object.assign(p, { vol: st ? st.vol : 1, dur: p.queue[p.qi].duration || 0 }); stAt = Date.now();
@@ -8859,11 +8872,13 @@ html:has(#npv.open.djpick) #player,body.djintro:has(#npv.open) #player{opacity:0
     const now = Date.now(), expected = lastPos + (s.paused ? 0 : (now - lastPosAt) / 1000);
     if (sig === lastSig && now - lastSent < 5000 && Math.abs(s.pos - expected) < 2) return;
     lastSig = sig; lastSent = now; lastPos = s.pos; lastPosAt = now;
-    call('state', { play: s }).then(d => { active = d.active; }).catch(() => { lastSig = ''; });
+    call('state', { play: s, claim: claiming }).then(d => { active = d.active; if (d.active === me) claiming = false; label(); }).catch(() => { lastSig = ''; });
   }
 
   function apply(d){
-    devices = d.devices; active = d.active; since = d.rev;
+    devices = d.devices; since = d.rev;
+    if (claiming && d.active !== me) { d.commands.forEach(run); return; }   // our claim hasn't reached the server yet
+    active = d.active;
     if (active && active !== me) { goRemote(); stAt = Date.now() - d.age_ms; if (d.play) show(d.play); }
     else if (remote) goLocal();
     d.commands.forEach(run);
@@ -8880,16 +8895,18 @@ html:has(#npv.open.djpick) #player,body.djintro:has(#npv.open) #player{opacity:0
   /* ---------- speaker button + device picker ---------- */
   const mk = id => { const b = document.createElement('button'); b.id = id; b.className = 'cxbtn'; b.title = 'Devices'; b.onclick = e => { e.stopPropagation(); picker(); }; return b; };
   const buttons = [mk('cxbar'), mk('cxnp')];
-  $('player').querySelector('.rt').before(buttons[0]);
+  $('exp').before(buttons[0]);
+  const devIcon = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="13" height="12" rx="2"/><path d="M5 20h8"/><rect x="17" y="8" width="5" height="12" rx="1.5"/></svg>';
+  const bar = document.createElement('button'); bar.id = 'cxaway'; bar.onclick = buttons[0].onclick;
+  $('player').after(bar);
   document.querySelector('#npv .npctl').after(buttons[1]);
   const nameOf = id => (devices.find(d => d.id === id) || {}).name || 'another device';
   function label(){
     const away = active && active !== me;
-    buttons.forEach((b, i) => {
-      b.classList.toggle('on', !!away);
-      b.innerHTML = ic('vol', 18) + (away ? '<span>' + (i ? 'Listening on ' + esc(nameOf(active)) : '') + '</span>' : '');
-      b.title = away ? 'Listening on ' + nameOf(active) : 'Devices';
-    });
+    const text = away ? 'Playing on ' + nameOf(active) : '';
+    document.body.classList.toggle('cxaway', !!away);
+    bar.innerHTML = ic('vol', 18) + '<span>' + esc(text) + '</span>';
+    buttons.forEach((btn, i) => { btn.innerHTML = (i ? ic('vol', 18) : devIcon) + (i ? '<span>' + esc(text || 'Devices') + '</span>' : ''); btn.title = text || 'Devices'; });
   }
   function picker(){
     if (!signedIn()) return toast('Sign in to use other devices', true);
