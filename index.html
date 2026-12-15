@@ -8722,7 +8722,7 @@ html:has(#npv.open) #cxaway{display:none!important}
 (function(){
   if (typeof acct === 'undefined') return;
   const native = !!window.IsaiNative;
-  const box = native ? localStorage : sessionStorage;
+  const box = localStorage;
   let me = box.getItem('isai_device_id');
   if (!me) { me = 'd' + Math.random().toString(36).slice(2) + Date.now().toString(36); box.setItem('isai_device_id', me); }
   const ua = navigator.userAgent;
@@ -8732,15 +8732,18 @@ html:has(#npv.open) #cxaway{display:none!important}
     navigator.userAgentData.getHighEntropyValues(['model']).then(v => { if (v.model) myName = v.model; }).catch(() => {});
 
   let devices = [], active = null, since = 0, remote = false, st = null, stAt = 0, realA = null;
-  let claiming = false, lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, taking = false, shownId = null, shownPaused = null;
+  let polling = null, claiming = false, lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, taking = false, shownId = null, shownPaused = null;
   const orig = { play: playCurrent, step, preload: preloadNext, queue: addToQueue };
   const signedIn = () => !window.__guest && !!acctTok();
 
   async function call(path, body){
-    const r = await fetch(ACCT_SERVER + '/isai/connect/' + path, { method: 'POST',
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
+    if (path === 'poll') polling = ctl;
+    const r = await fetch(ACCT_SERVER + '/isai/connect/' + path, { method: 'POST', signal: ctl.signal,
       headers: { 'Content-Type': 'application/json', 'X-Token': acctTok() },
       body: JSON.stringify(Object.assign({ device_id: me, name: myName }, body)) });
     const d = await r.json().catch(() => ({}));
+    clearTimeout(timer);
     if (!r.ok) throw new Error(d.error || 'Connect error');
     return d;
   }
@@ -8888,7 +8891,7 @@ html:has(#npv.open) #cxaway{display:none!important}
     for (;;) {
       if (!signedIn()) { await new Promise(r => setTimeout(r, 3000)); continue; }
       try { apply(await call('poll', { since })); }
-      catch { since = 0; await new Promise(r => setTimeout(r, 4000)); }
+      catch { since = 0; await new Promise(r => setTimeout(r, 1500)); }
     }
   }
 
@@ -8932,6 +8935,16 @@ html:has(#npv.open) #cxaway{display:none!important}
   }
   /* iOS only lets media start later if the element was touched by a tap first */
   addEventListener('pointerdown', () => { if (!remote) for (const el of [a, standby]) if (!el.getAttribute('src')) el.load(); }, { once: true, capture: true });
+
+  /* a request left over from before the phone slept can hang: drop it and check in again */
+  const wake = () => { since = 0; lastSig = ''; if (polling) polling.abort(); };
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+  addEventListener('online', wake);
+  addEventListener('pagehide', e => {          // app or tab closed: leave the device list at once
+    if (e.persisted || !signedIn()) return;
+    fetch(ACCT_SERVER + '/isai/connect/leave', { method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json', 'X-Token': acctTok() }, body: JSON.stringify({ device_id: me }) }).catch(() => {});
+  });
 
   label();
   setInterval(() => { paint(); report(); }, 500);
