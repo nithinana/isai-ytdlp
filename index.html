@@ -8716,6 +8716,9 @@ body.cxaway #player{bottom:48px!important}
   body.cxaway #cxnp{color:#1ed760;opacity:1}
 }
 html:has(#npv.open) #cxaway{display:none!important}
+html:has(#npv.open) body.cxaway #player.on{bottom:14px!important}
+#npv.lytab #cxnp,#npv.lyfull #cxnp,#npv.djly #cxnp{display:none!important}
+body.cxaway #cxbar{color:#1ed760!important}
 </style>
 <script>
 /* ===== Isai Connect: one device plays, the others control it ===== */
@@ -8758,11 +8761,11 @@ html:has(#npv.open) #cxaway{display:none!important}
   function snapshot(pos){
     const from = Math.max(0, qi - 20), list = queue.slice(from, from + 200).map(slim);
     const ready = !loading && current && a._tid === current.id;
-    return { acks, loading, queue: list, qi: qi - from, qEnd: qEnd > qi ? qEnd - from : -1, queueName,
+    return { acks, loading, buffering, queue: list, qi: qi - from, qEnd: qEnd > qi ? qEnd - from : -1, queueName,
       pos: pos !== undefined ? pos : ready ? a.currentTime || 0 : loading ? 0 : restorePos || 0,
       dur: (ready && a.duration) || (current && current.duration) || 0, paused: loading ? holdPause : a.paused, vol: a.volume, shuffle, repeat };
   }
-  const nowPos = () => !st ? 0 : Math.min(st.dur || 1e9, st.pos + (st.paused || st.loading ? 0 : (Date.now() - stAt) / 1000));
+  const nowPos = () => !st ? 0 : Math.min(st.dur || 1e9, st.pos + (st.paused || st.loading || st.buffering ? 0 : (Date.now() - stAt) / 1000));
   const freeze = () => { st.pos = nowPos(); stAt = Date.now(); };
 
   /* stands in for the media element while another device is the speaker: nothing is loaded here */
@@ -8822,7 +8825,11 @@ html:has(#npv.open) #cxaway{display:none!important}
     $('dur').textContent = $('mdur').textContent = '-' + fmt(Math.max(0, d - pos));
     $('mprog').style.width = (p * 100) + '%';
     if (!seeking) { $('seek').value = $('mseek').value = p * 1000; fillRange($('seek')); fillRange($('mseek')); }
-    if (shownPaused !== st.paused) { shownPaused = st.paused; setPP(); }
+    const busy = !!(st.loading || st.buffering);
+    buffering = busy;
+    $('pp').classList.toggle('loading', busy); $('mpp').classList.toggle('loading', busy);
+    const key = st.paused + '|' + busy;
+    if (shownPaused !== key) { shownPaused = key; setPP(); }
     if (npTab === 'lyrics') lyUpdate();
   }
 
@@ -8860,10 +8867,12 @@ html:has(#npv.open) #cxaway{display:none!important}
     }
     const p = snapshot(startAt); p.paused = false;
     if (!p.queue[p.qi]) return;
-    st = Object.assign(p, { vol: st ? st.vol : 1, dur: p.queue[p.qi].duration || 0 }); stAt = Date.now();
+    st = Object.assign(p, { loading: true, buffering: false, vol: st ? st.vol : 1, dur: p.queue[p.qi].duration || 0 }); stAt = Date.now();
     cmd(Object.assign({ type: 'play' }, p)); show(st);
   };
-  step = function(d, auto){ if (!remote) return orig.step(d, auto); if (!auto) cmd({ type: d > 0 ? 'next' : 'prev' }); };
+  step = function(d, auto){ if (!remote) return orig.step(d, auto); if (auto) return;
+    cmd({ type: d > 0 ? 'next' : 'prev' });
+    if (st && d > 0) { freeze(); st.loading = true; paint(); } };
   preloadNext = function(){ if (!remote) return orig.preload(); };
   addToQueue = function(t){
     orig.queue(t);
@@ -8879,7 +8888,7 @@ html:has(#npv.open) #cxaway{display:none!important}
     if (remote || !signedIn() || !current || qi < 0 || (active && active !== me)) return;
     if (!active && s0()) return;
     const s = snapshot();
-    const sig = [current.id, s.paused, s.qi, s.queue.map(t => t.id).join(), s.shuffle, s.repeat, s.vol, s.loading, JSON.stringify(acks)].join('|');
+    const sig = [current.id, s.paused, s.qi, s.queue.map(t => t.id).join(), s.shuffle, s.repeat, s.vol, s.loading, s.buffering, JSON.stringify(acks)].join('|');
     const now = Date.now(), expected = lastPos + (s.paused || s.loading ? 0 : (now - lastPosAt) / 1000);
     if (sig === lastSig && now - lastSent < 5000 && Math.abs(s.pos - expected) < 2) return;
     lastSig = sig; lastSent = now; lastPos = s.pos; lastPosAt = now;
