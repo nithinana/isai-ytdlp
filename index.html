@@ -8722,7 +8722,7 @@ html:has(#npv.open) #cxaway{display:none!important}
 (function(){
   if (typeof acct === 'undefined') return;
   const native = !!window.IsaiNative;
-  const box = localStorage;
+  const box = native || navigator.standalone || matchMedia('(display-mode: standalone)').matches ? localStorage : sessionStorage;
   let me = box.getItem('isai_device_id');
   if (!me) { me = 'd' + Math.random().toString(36).slice(2) + Date.now().toString(36); box.setItem('isai_device_id', me); }
   const ua = navigator.userAgent;
@@ -8732,7 +8732,7 @@ html:has(#npv.open) #cxaway{display:none!important}
     navigator.userAgentData.getHighEntropyValues(['model']).then(v => { if (v.model) myName = v.model; }).catch(() => {});
 
   let devices = [], active = null, since = 0, remote = false, st = null, stAt = 0, realA = null;
-  let polling = null, claiming = false, lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, taking = false, shownId = null, shownPaused = null;
+  let polling = null, claiming = false, lastSig = '', lastSent = 0, lastPos = 0, lastPosAt = 0, shownId = null, shownPaused = null;
   const orig = { play: playCurrent, step, preload: preloadNext, queue: addToQueue };
   const signedIn = () => !window.__guest && !!acctTok();
 
@@ -8748,16 +8748,21 @@ html:has(#npv.open) #cxaway{display:none!important}
     return d;
   }
   let chain = Promise.resolve();   // commands arrive in the order they were tapped
-  const cmd = c => { chain = chain.then(() => call('command', { cmd: c })).catch(e => toast(e.message, true)); };
+  let holdPause = false, seq = Date.now(), waiting = 0, waitingAt = 0, acks = {};
+  const cmd = c => {
+    c = Object.assign({}, c, { from: me, n: ++seq }); waiting = c.n; waitingAt = Date.now();
+    chain = chain.then(() => call('command', { cmd: c })).catch(e => { waiting = 0; since = 0; toast(e.message, true); });
+  };
 
   /* a slice of the queue around the current song, so long playlists stay small */
   function snapshot(pos){
     const from = Math.max(0, qi - 20), list = queue.slice(from, from + 200).map(slim);
-    return { queue: list, qi: qi - from, qEnd: qEnd > qi ? qEnd - from : -1, queueName,
-      pos: pos === undefined ? (a.src ? a.currentTime || 0 : restorePos || 0) : pos,
-      dur: a.duration || (current && current.duration) || 0, paused: a.paused, vol: a.volume, shuffle, repeat };
+    const ready = !loading && current && a._tid === current.id;
+    return { acks, loading, queue: list, qi: qi - from, qEnd: qEnd > qi ? qEnd - from : -1, queueName,
+      pos: pos !== undefined ? pos : ready ? a.currentTime || 0 : loading ? 0 : restorePos || 0,
+      dur: (ready && a.duration) || (current && current.duration) || 0, paused: loading ? holdPause : a.paused, vol: a.volume, shuffle, repeat };
   }
-  const nowPos = () => !st ? 0 : Math.min(st.dur || 1e9, st.pos + (st.paused ? 0 : (Date.now() - stAt) / 1000));
+  const nowPos = () => !st ? 0 : Math.min(st.dur || 1e9, st.pos + (st.paused || st.loading ? 0 : (Date.now() - stAt) / 1000));
   const freeze = () => { st.pos = nowPos(); stAt = Date.now(); };
 
   /* stands in for the media element while another device is the speaker: nothing is loaded here */
@@ -8823,16 +8828,18 @@ html:has(#npv.open) #cxaway{display:none!important}
 
   async function start(p){
     adopt(p); shuffle = !!p.shuffle; repeat = p.repeat || 'off'; paintModes();
-    userPaused = false; taking = true;
-    try { await orig.play(p.pos || 0); if (p.paused) { userPaused = true; a.pause(); } }
-    finally { taking = false; lastSig = ''; }
+    userPaused = false;
+    await orig.play(p.pos || 0);
+    const t = p.queue[p.qi];                    // only pause if a newer song hasn't replaced this one
+    if (p.paused && current && t && current.id === t.id) { userPaused = true; a.pause(); }
   }
   function run(c){
+    if (c.from) { acks[c.from] = c.n; lastSig = ''; }
     if (c.type === 'take') { goLocal(); if (c.play && c.play.queue.length) start(c.play); return; }
     if (remote) return;
     if (c.type === 'play') start(c);
-    else if (c.type === 'pause') { userPaused = true; a.pause(); }
-    else if (c.type === 'resume') { if (a.paused) doPP(); }
+    else if (c.type === 'pause') { userPaused = true; if (loading) holdPause = true; else a.pause(); }
+    else if (c.type === 'resume') { holdPause = false; if (loading) userPaused = false; else if (a.paused) doPP(); }
     else if (c.type === 'next') orig.step(1);
     else if (c.type === 'prev') doPrev();
     else if (c.type === 'seek') { if (a.src) a.currentTime = c.pos; else restorePos = c.pos; }
@@ -8846,7 +8853,7 @@ html:has(#npv.open) #cxaway{display:none!important}
   }
 
   playCurrent = function(startAt = 0){
-    if (!remote) return orig.play(startAt);
+    if (!remote) { userPaused = false; holdPause = false; return orig.play(startAt); }
     if (st && st.paused) {                      // nothing is actually playing elsewhere: play it here
       goLocal(); active = me; claiming = true; userPaused = false; label();
       return orig.play(startAt);
@@ -8867,12 +8874,13 @@ html:has(#npv.open) #cxaway{display:none!important}
       setTimeout(() => cmd({ type: 'mode', shuffle, repeat }), 0);
   }, true);
 
+  const s0 = () => !loading && a.paused;
   function report(){
-    if (remote || taking || loading || !signedIn() || !current || qi < 0 || (active && active !== me)) return;
-    if (!active && a.paused) return;
+    if (remote || !signedIn() || !current || qi < 0 || (active && active !== me)) return;
+    if (!active && s0()) return;
     const s = snapshot();
-    const sig = [current.id, s.paused, s.qi, s.queue.map(t => t.id).join(), s.shuffle, s.repeat, s.vol].join('|');
-    const now = Date.now(), expected = lastPos + (s.paused ? 0 : (now - lastPosAt) / 1000);
+    const sig = [current.id, s.paused, s.qi, s.queue.map(t => t.id).join(), s.shuffle, s.repeat, s.vol, s.loading, JSON.stringify(acks)].join('|');
+    const now = Date.now(), expected = lastPos + (s.paused || s.loading ? 0 : (now - lastPosAt) / 1000);
     if (sig === lastSig && now - lastSent < 5000 && Math.abs(s.pos - expected) < 2) return;
     lastSig = sig; lastSent = now; lastPos = s.pos; lastPosAt = now;
     call('state', { play: s, claim: claiming }).then(d => { active = d.active; if (d.active === me) claiming = false; label(); }).catch(() => { lastSig = ''; });
@@ -8882,7 +8890,11 @@ html:has(#npv.open) #cxaway{display:none!important}
     devices = d.devices; since = d.rev;
     if (claiming && d.active !== me) { d.commands.forEach(run); return; }   // our claim hasn't reached the server yet
     active = d.active;
-    if (active && active !== me) { goRemote(); stAt = Date.now() - d.age_ms; if (d.play) show(d.play); }
+    if (active && active !== me) {
+      goRemote();
+      const stale = waiting && Date.now() - waitingAt < 15000 && !(d.play && d.play.acks && d.play.acks[me] >= waiting);
+      if (d.play && !stale) { waiting = 0; stAt = Date.now() - d.age_ms; show(d.play); }
+    }
     else if (remote) goLocal();
     d.commands.forEach(run);
     label();
@@ -8947,7 +8959,10 @@ html:has(#npv.open) #cxaway{display:none!important}
   });
 
   label();
-  setInterval(() => { paint(); report(); }, 500);
+  setInterval(() => {
+    if (holdPause && !loading && !remote && !a.paused) { holdPause = false; userPaused = true; a.pause(); }
+    paint(); report();
+  }, 500);
   loop();
 })();
 </script>
